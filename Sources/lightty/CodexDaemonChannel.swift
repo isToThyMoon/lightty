@@ -24,8 +24,8 @@ protocol CodexDaemonConnection: AnyObject {
 ///
 /// 后台进程重启（Codex 升级时就会）不会让这条连接自己断开：`proxy` 里两个方向的转发要
 /// 都结束才退出（上游 `stdio-to-uds` 的 `try_join!`），后台进程那头读到结尾只结束了一个方向，
-/// 另一个还在等标准输入，标准输出也不关——这边读不到结尾，以为还连着。它只在下一次往里写
-/// 时写不进死掉的 socket、报错退出。所以断线要靠写一次才发现，见 `CodexSessionRouter.probe`。
+/// 另一个还在等标准输入，标准输出也不关——这边读不到结尾，以为还连着。0.167 在下一次往里写时
+/// 报错退出；0.173 写了也不退、不回。所以断线靠写一次、限时等回应才发现，见 `CodexSessionRouter.probe`。
 final class CodexDaemonChannel: CodexDaemonConnection, @unchecked Sendable {
     /// 广播与请求结果都在主线程回调。
     var onNotification: ((String, [String: Any]) -> Void)?
@@ -130,17 +130,18 @@ final class CodexDaemonChannel: CodexDaemonConnection, @unchecked Sendable {
         var buffer = Data()
         var handshakeDone = false
         var decoder = WebSocketFrames.Decoder()
-        while true {
+        // 这条线程跟应用同寿，没有自动释放池就永远不清：每块管道数据和每条解析出的通知
+        // 都会攒着（实测四天两三个 GB）。每读一块排空一次。
+        while autoreleasepool(invoking: { () -> Bool in
             let chunk = handle.availableData
-            if chunk.isEmpty { break }
+            if chunk.isEmpty { return false }
             buffer.append(chunk)
             if !handshakeDone {
                 guard let end = buffer.range(of: Data("\r\n\r\n".utf8)) else {
-                    if buffer.count > 16 * 1024 { break }
-                    continue
+                    return buffer.count <= 16 * 1024
                 }
                 let head = String(decoding: buffer[..<end.lowerBound], as: UTF8.self)
-                guard head.split(separator: "\r\n").first?.contains(" 101 ") == true else { break }
+                guard head.split(separator: "\r\n").first?.contains(" 101 ") == true else { return false }
                 handshakeDone = true
                 finishUpgrade()
                 buffer = Data(buffer[end.upperBound...])
@@ -155,8 +156,9 @@ final class CodexDaemonChannel: CodexDaemonConnection, @unchecked Sendable {
                     case .close: throw WebSocketFrames.Failure.closed
                     }
                 }
-            } catch { break }
-        }
+            } catch { return false }
+            return true
+        }) {}
         close()
         try? handle.close()
     }

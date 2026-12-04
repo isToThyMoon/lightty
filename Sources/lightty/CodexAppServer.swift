@@ -256,9 +256,10 @@ private final class Connection: @unchecked Sendable {
         var buffer = Data()
         // 已经确认没有换行的前缀长度：每块只在新到的部分里找，长消息不会变成平方级的反复扫描。
         var scanned = 0
-        while true {
+        // 线程上没有自动释放池：每读一块排空一次，否则管道数据和解析结果攒到线程退出才放。
+        while autoreleasepool(invoking: { () -> Bool in
             let chunk = handle.availableData
-            if chunk.isEmpty { break }  // EOF：进程退出了
+            if chunk.isEmpty { return false }  // EOF：进程退出了
             buffer.append(chunk)
             while let newline = buffer[(buffer.startIndex + scanned)...].firstIndex(of: 10) {
                 dispatch(buffer[buffer.startIndex..<newline])
@@ -269,9 +270,10 @@ private final class Connection: @unchecked Sendable {
             if buffer.count > Self.maximumLine {
                 // 超限：先让等着的调用方知道是太大，而不是笼统的「接口不支持」；进程可能还活着，下面关它的 stdin
                 failAll(CodexAppServer.Failure.tooLarge)
-                break
+                return false
             }
-        }
+            return true
+        }) {}
         close()
         try? handle.close()
     }
