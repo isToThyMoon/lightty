@@ -46,15 +46,15 @@ struct PaneSessionState: Equatable {
     /// Codex TUI 到第一句提交才建线程、才跑 `SessionStart`，启动那一段只有标题能说明它是谁。
     /// 只用于显示，会话关联与恢复仍只认 `sessionKey`。
     var displayAgent: SessionAgent? { sessionKey?.agent ?? titleAgent }
-    /// 显示的标题，同一时刻只有一个来源，来源之间不穿插（穿插就是闪）：
-    /// - hook 绑定了会话：官方目录的标题；目录还没读到时用 pane 名，目录到达换一次。
-    /// - 没有绑定、但标题看得出是 agent 写的：原文照显示，和原生终端一样，hook 没装也看得见
-    ///   它的状态前缀；改名走 `/rename`，前缀由 agent 自己更新。
-    /// - 都没有：pane 名，完全归 lightty 和用户。shell 写的标题不显示。
+    /// 显示的标题，按优先级取第一个有的：
+    /// - hook 绑定了会话：官方目录的标题。
+    /// - agent 自己写的终端标题：hook 没装时是原文（带状态前缀，和原生终端一样）；装了是去掉前缀的正文，
+    ///   顶在会话还没关联上、目录还没读到的时候。改名走 `/rename`。
+    /// - pane 名，完全归 lightty 和用户。shell 写的标题不显示。
     var title: String {
         if binding.sessionKey != nil {
             let title = session?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return title.isEmpty ? terminalName : title
+            if !title.isEmpty { return title }
         }
         let agentTitle = agentTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return agentTitle.isEmpty ? terminalName : agentTitle

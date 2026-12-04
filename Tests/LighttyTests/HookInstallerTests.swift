@@ -172,7 +172,7 @@ final class HookInstallerTests: XCTestCase {
             library.registerPane(pane, name: "Terminal 103", directory: nil)
             library.noteTerminalTitle(title, in: pane)
             XCTAssertEqual(library.paneState(for: pane)?.title,
-                           c.expected == .installed ? "Terminal 103" : title, c.name)
+                           c.expected == .installed ? "Conversation" : title, c.name)
             library.removePane(pane)
             if case .unreadable(let reason) = c.expected {
                 guard case .unreadable(let actualReason) = actual else {

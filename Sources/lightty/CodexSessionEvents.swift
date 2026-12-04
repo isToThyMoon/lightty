@@ -13,6 +13,8 @@ enum CodexSessionEvents {
 
     struct Thread: Equatable {
         let id: String?
+        /// 会话名（`/rename` 或自动起名）；界面把它写进终端标题。
+        let name: String?
         let directory: String?
         let createdAt: Date?
         let activity: PaneStatusStore.CodexActivity?
@@ -20,6 +22,7 @@ enum CodexSessionEvents {
 
         init(_ wire: [String: Any]) {
             id = wire["id"] as? String
+            name = (wire["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             directory = wire["cwd"] as? String
             createdAt = (wire["createdAt"] as? Double).map(Date.init(timeIntervalSince1970:))
             activity = CodexSessionEvents.activity(wire["status"] as? [String: Any])

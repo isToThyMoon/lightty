@@ -302,13 +302,13 @@ struct SessionModelTests {
         #expect(f.library.paneState(for: id)?.title == "回应问候 | florian")
         f.library.commandFinished(in: id, at: Date())
 
-        // —— 装了 hook：标题走 hook + 目录，agent 的标题只贡献图标
+        // —— 装了 hook：绑定前（或 hook 拿不到会话时）退回终端标题的正文，状态前缀不显示
         f.hookInstalled = true
         f.library.noteTerminalTitle("⠋ lightty", in: id)
-        #expect(f.library.paneState(for: id)?.title == "Build", "Codex 启动转圈：pane 名不动")
-        #expect(f.library.paneState(for: id)?.displayAgent == .codex, "但图标已经有了")
+        #expect(f.library.paneState(for: id)?.title == "lightty", "Codex 启动转圈：显示正文，不带转圈")
+        #expect(f.library.paneState(for: id)?.displayAgent == .codex)
         f.library.noteTerminalTitle("lightty", in: id)
-        #expect(f.library.paneState(for: id)?.title == "Build")
+        #expect(f.library.paneState(for: id)?.title == "lightty")
 
         try await f.load([record])
         try await f.status(.idle, event: "SessionStart", pane: id, record: record)
@@ -318,7 +318,8 @@ struct SessionModelTests {
 
         try await f.status(.idle, event: "SessionEnd", pane: id, record: record)
         #expect(f.library.paneState(for: id)?.sessionKey == nil)
-        #expect(f.library.paneState(for: id)?.title == "Build", "退出直接回 pane 名，不亮旧标题")
+        f.library.commandFinished(in: id, at: Date())
+        #expect(f.library.paneState(for: id)?.title == "Build", "agent 退出回 pane 名，不亮旧标题")
         #expect(f.library.paneState(for: id)?.displayAgent == nil, "图标一起走")
     }
 

@@ -111,6 +111,8 @@ private final class FakeDaemonConnection: CodexDaemonConnection {
     var onNotification: ((String, [String: Any]) -> Void)?
     var onClose: (() -> Void)?
     var dead = false
+    /// 0.173 的样子：后台进程换过之后，写进去的请求既不报错也没有回应，连接也不断。
+    var silent = false
     private(set) var requests: [String] = []
     var threads: [String: [String: Any]] = [:]
     var holdsReads = false
@@ -123,6 +125,7 @@ private final class FakeDaemonConnection: CodexDaemonConnection {
     func request(_ method: String, params: [String: Any], completion: @escaping ([String: Any]?) -> Void) {
         requests.append(method)
         guard !dead else { completion(nil); close(); return }
+        guard !silent else { return }
         let result: [String: Any]?
         switch method {
         case "initialize": result = [:]
@@ -314,5 +317,70 @@ struct CodexDaemonReconnectTests {
         f.library.associate(.attached(f.association(record)), with: f.pane())
         try await f.wait { connections.count == 2 && connections[1].requests.contains("thread/loaded/list") }
         #expect(first.requests.last == "thread/loaded/list", "死连接是被这一次补查写出来的")
+    }
+
+    /// 回归：Codex 0.173 的 `proxy` 在后台进程重启后，写进去既不退出也不回应。连接看着一直活着，
+    /// 新会话对不上 pane，标题、状态、输出速度全没了。探测限时，没回应就断开重连。
+    @Test func aProbeWithoutAnAnswerReconnects() async throws {
+        let f = try SessionModelFixture()
+        defer { f.close() }
+        let record = f.record("thread-after-upgrade")
+        try await f.load([record])
+        var connections: [FakeDaemonConnection] = []
+        let router = CodexSessionRouter(library: f.library, socketPath: "/nonexistent.sock",
+                                        runDirectory: f.root.appendingPathComponent("run"),
+                                        probeDeadline: 0.05, connect: { _ in
+            let connection = FakeDaemonConnection(loaded: { [record.key.nativeID] })
+            connections.append(connection)
+            return connection
+        })
+        router.start()
+        defer { router.stop() }
+        try await f.wait { connections.first?.requests.contains("thread/loaded/list") == true }
+        let first = try #require(connections.first)
+
+        first.silent = true
+        f.library.associate(.attached(f.association(record)), with: f.pane())
+        try await f.wait { connections.count == 2 && connections[1].requests.contains("thread/loaded/list") }
+    }
+}
+
+/// agents 视图（空输入框按 ←）里切到另一段会话：没有 `thread/started`、启动参数里没有 ID，
+/// 只有标题换成了那段会话的名字。名字唯一才认，认了就把 pane 关联过去。
+@MainActor
+struct CodexAgentsViewTests {
+    @Test func titleNamesAreMatchedOnlyWhenUnique() {
+        func thread(_ id: String, _ name: String?, source: String = "user") -> CodexSessionEvents.Thread {
+            .init(["id": id, "name": name as Any, "threadSource": source])
+        }
+        let threads = [thread("a", "研究 NX2Apple"), thread("b", nil), thread("c", "研究", source: "thread_title")]
+        #expect(CodexSessionRouter.titleMatch("研究 NX2Apple | ggbom", threads: threads)?.id == "a")
+        #expect(CodexSessionRouter.titleMatch("研究 NX2Apple", threads: threads)?.id == "a")
+        #expect(CodexSessionRouter.titleMatch("研究 NX2Apple 2", threads: threads) == nil, "前缀不算，必须到分隔符")
+        #expect(CodexSessionRouter.titleMatch("研究 | ggbom", threads: threads) == nil, "临时会话不参与")
+        #expect(CodexSessionRouter.titleMatch("研究 NX2Apple | ggbom",
+                                              threads: threads + [thread("d", "研究 NX2Apple")]) == nil, "重名不认")
+    }
+
+    @Test func switchingThreadsInTheAgentsViewMovesThePane() async throws {
+        let f = try SessionModelFixture()
+        defer { f.close() }
+        let fresh = f.record("fresh-thread"), picked = f.record("picked-thread", title: "研究 NX2Apple")
+        let pane = f.pane()
+        try await f.load([fresh, picked])
+        f.library.associate(.attached(f.association(fresh)), with: pane)
+        let connection = FakeDaemonConnection(loaded: { [fresh.key.nativeID, picked.key.nativeID] })
+        connection.threads[fresh.key.nativeID] = ["id": fresh.key.nativeID, "status": ["type": "idle"]]
+        connection.threads[picked.key.nativeID] = ["id": picked.key.nativeID, "name": "研究 NX2Apple",
+                                                    "cwd": f.root.path, "status": ["type": "idle"]]
+        let router = CodexSessionRouter(library: f.library, socketPath: "/nonexistent.sock",
+            runDirectory: f.root.appendingPathComponent("run"), connect: { _ in connection })
+        router.start()
+        defer { router.stop() }
+        try await f.wait { connection.requests.contains("thread/loaded/list") }
+        await awaitMainQueue(hops: 2)
+        f.library.noteTerminalTitle("⠋ 新会话 | ggbom", in: pane)
+        f.library.noteTerminalTitle("研究 NX2Apple | ggbom", in: pane)
+        try await f.wait { f.library.paneState(for: pane)?.sessionKey == picked.key }
     }
 }

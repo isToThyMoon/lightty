@@ -12,7 +12,7 @@ public struct AgentDiagnostic: Equatable, Sendable {
         case inheritedTerminal, sessionRecord, nestedSession, missingRoute, ignoredSessionEnd, unsupportedPayload
         case sent, sendFailed, noTask, alreadyInjected, unreadableTask, outputWritten, outputFailed
         case accepted, detachedPane, staleTimestamp, staleSession, staleProcess, settledTurn
-        case connecting, connected, disconnected, handshakeTimeout, launchFailed, lookupFailed
+        case connecting, connected, disconnected, handshakeTimeout, probeTimeout, launchFailed, lookupFailed
         case declaredSession, resumeArgument, uniqueDirectory, nearestStart, unresolved, removed, writeFailed
         case foreground, titleMatched, titleUnmatched, list, requested
     }

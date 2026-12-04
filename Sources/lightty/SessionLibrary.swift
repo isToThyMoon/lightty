@@ -123,6 +123,9 @@ final class SessionLibrary {
     /// 每一条终端标题的旁听者（`ClaudeAgentView`）：它从标题里认出 pane 正在显示哪段会话。
     /// 在这里处理完标题之后才调用。
     var terminalTitleObserver: ((UUID, String) -> Void)?
+    /// Codex pane 的标题正文变了（`CodexSessionRouter`）：界面在 agents 视图里切到另一段会话时，
+    /// 标题换成那段会话的名字，这是它切了会话的唯一公开迹象。
+    var codexTitleBodyObserver: ((UUID, String) -> Void)?
 
     /// 每个 pane 上次从终端标题里读到的会话标题，只用来判断有没有变。
     private var terminalTitleNames: [UUID: String] = [:]
@@ -226,8 +229,8 @@ final class SessionLibrary {
     ///
     /// 认出 agent 的标题：哪家在跑记下来（图标从这里来——Codex 到第一句提交才跑 `SessionStart`，
     /// 启动那一段只有标题能说明它是谁）；这家的 hook 插件**没装**时原文落到模型直接显示，
-    /// 和原生终端一样，此时 pane 头的改名是只读的；装了就不显示，标题走 hook + 官方目录，
-    /// 启动阶段是图标 + pane 名，目录到达换一次。有 hook 状态时，store 只用标题补没有 Interrupt hook 的中断缺口；
+    /// 和原生终端一样，此时 pane 头的改名是只读的；装了就记正文（去掉状态前缀），只在会话还没关联上、
+    /// 或官方目录还没给标题时顶上——hook 拿不到会话（如 Codex 升级后旁听连接失效）也不至于只剩 pane 名。有 hook 状态时，store 只用标题补没有 Interrupt hook 的中断缺口；
     /// 正文变了（`/rename`、自动起名）就重读官方目录——标题的真值仍在目录里，
     /// 这里只是把「什么时候该重读」提前到改名那一刻。
     func noteTerminalTitle(_ title: String, in id: UUID) {
@@ -239,7 +242,8 @@ final class SessionLibrary {
             ?? SessionAgent.allCases.first { AgentTerminalTitle.parse(title, shape: $0.spec.terminalTitle)?.recognizedByPrefix == true }
         guard let agent, let parsed = AgentTerminalTitle.parse(title, shape: agent.spec.terminalTitle) else { return }
         runtime.inputs[id]?.titleAgent = agent
-        runtime.inputs[id]?.agentTitle = hookInstalled(agent) ? nil : title
+        // hook 装了，状态有圆点表示，只留正文；没装就原文照显示，和原生终端一样。
+        runtime.inputs[id]?.agentTitle = hookInstalled(agent) ? parsed.body : title
         reconcilePane(id)
         if registered != nil { statusStore.noteTerminalTitle(parsed, in: id) }
         // Codex 的 hook 全失效时用标题兜底；hook 在管时 store 自己会忽略。
@@ -247,6 +251,7 @@ final class SessionLibrary {
         guard terminalTitleNames[id] != parsed.body else { return }
         terminalTitleNames[id] = parsed.body
         if let key = runtime.panes[id]?.sessionKey { invalidateMetadata(for: key) }
+        if agent == .codex { codexTitleBodyObserver?(id, parsed.body) }
     }
 
     func removePane(_ id: UUID) {

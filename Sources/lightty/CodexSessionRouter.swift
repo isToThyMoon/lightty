@@ -49,15 +49,19 @@ final class CodexSessionRouter {
     /// 上次看到的在跑 Codex 的 pane：多出来一个就是有新界面起来了。
     private var codexPanes: Set<UUID> = []
     private var lastProbe = Date.distantPast
+    private let probeDeadline: TimeInterval
     // A response to thread/read must not overwrite a newer lifecycle notification.
     private var activityRevisions: [String: UUID] = [:]
 
     /// - Parameter connect: 起一条旁听连接。默认经 `codex app-server proxy`，测试换成替身。
+    /// - Parameter probeDeadline: 探测等回应的期限，过了就当连接已死（见 `probe`）。
     init(library: SessionLibrary, socketPath: String,
          runDirectory: URL = PaneRuntimeDirectory.runDirectory,
+         probeDeadline: TimeInterval = 10,
          diagnostic: @escaping (AgentDiagnostic) -> Void = AgentDiagnostic.emit,
          connect: @escaping (AgentHelperProcess) throws -> CodexDaemonConnection = { try CodexDaemonChannel($0) }) {
         self.diagnostic = diagnostic
+        self.probeDeadline = probeDeadline
         self.library = library
         self.socketPath = socketPath
         self.runDirectory = runDirectory
@@ -67,11 +71,13 @@ final class CodexSessionRouter {
     func start() {
         NotificationCenter.default.addObserver(self, selector: #selector(libraryDidChange),
                                                name: .lighttySessionLibraryDidChange, object: library)
+        library.codexTitleBodyObserver = { [weak self] pane, body in self?.noteTitle(body, in: pane) }
         connectIfNeeded()
     }
 
     func stop() {
         NotificationCenter.default.removeObserver(self)
+        library.codexTitleBodyObserver = nil
         channel?.onClose = nil
         channel?.close()
         channel = nil
@@ -101,19 +107,30 @@ final class CodexSessionRouter {
     }
 
     /// 往连接里写一次：补查已加载的会话。连接活着，错过的会话顺带对上 pane；后台进程已经
-    /// 换过（`proxy` 读不到结尾，见 `CodexDaemonChannel`），这一写让 `proxy` 报错退出，
-    /// 连接随之关闭并重连。只在上面两种时机探，平时不发任何东西。
+    /// 换过（`proxy` 读不到结尾，见 `CodexDaemonChannel`），就断开重连。只在上面两种时机探，
+    /// 平时不发任何东西。
+    ///
+    /// 不能指望 `proxy` 自己退出：0.167 一写就报错退出，0.173 写进去既不退也不回，连接看着还在，
+    /// 新会话一个都对不上。所以 `probeDeadline` 内没回应就当连接已死。
     private func probe() {
         guard let channel, initialized else { return }
         lastProbe = Date()
-        catchUp(on: channel, retryingUnresolved: false)
+        var answered = false
+        catchUp(on: channel, retryingUnresolved: false) { answered = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + probeDeadline) { [weak self, weak channel] in
+            guard let self, let channel, self.channel === channel, !answered else { return }
+            self.diagnostic(.init(.daemonConnection, .probeTimeout, agent: .codex))
+            channel.close()
+        }
     }
 
     /// 补查后台进程里已加载的会话。`retryingUnresolved` 为 false 时跳过试过、没对上的：
     /// 后台进程里总挂着界面早已退出的残留会话，每次探测都重对一遍就是每次一轮全量进程扫描；
     /// 它们真有了新动静，状态广播会再触发 `lookUp`。
-    private func catchUp(on channel: CodexDaemonConnection, retryingUnresolved: Bool = true) {
+    private func catchUp(on channel: CodexDaemonConnection, retryingUnresolved: Bool = true,
+                         answered: @escaping () -> Void = {}) {
         channel.request("thread/loaded/list", params: [:]) { [weak self] loaded in
+            if loaded != nil { answered() }
             guard let self else { return }
             for id in (loaded?["data"] as? [String]) ?? [] where retryingUnresolved || self.unresolved[id] == nil {
                 self.lookUp(id)
@@ -212,6 +229,76 @@ final class CodexSessionRouter {
                 self.library.noteCodexActivity(activity, threadID: id)
             }
             self.consider(thread, announced: false)
+        }
+    }
+
+    // MARK: - 按标题对 pane
+
+    /// agents 视图（空输入框按 ←）里切到另一段会话：界面对它发 `thread/resume`，没有
+    /// `thread/started`、启动参数里也没有会话 ID，`choose` 对不上。唯一公开的迹象是标题换成了
+    /// 那段会话的名字（默认 `<会话名> | <项目名>`）。和 `ClaudeAgentView` 同一个原则：标题只决定
+    /// 什么时候去问，答案从后台进程已加载的会话里核对——名字对得上、而且只有一段对得上才认，
+    /// 重名或还没起名就不认。刚切过去时会话可能还没加载完，没对上隔 2 秒再问一次。
+    private func noteTitle(_ body: String, in pane: UUID, retrying: Bool = false) {
+        guard let channel, initialized, !body.isEmpty else { return }
+        channel.request("thread/loaded/list", params: [:]) { [weak self, weak channel] loaded in
+            guard let self, let channel else { return }
+            let ids = (loaded?["data"] as? [String]) ?? []
+            var threads: [CodexSessionEvents.Thread] = []
+            var pending = ids.count
+            func finish() {
+                guard let match = Self.titleMatch(body, threads: threads) else {
+                    if !retrying {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                            self?.noteTitle(body, in: pane, retrying: true)
+                        }
+                    }
+                    return
+                }
+                self.show(match, in: pane)
+            }
+            guard pending > 0 else { return finish() }
+            for id in ids {
+                channel.request("thread/read", params: ["threadId": id, "includeTurns": false]) { result in
+                    if let wire = result?["thread"] as? [String: Any] { threads.append(.init(wire)) }
+                    pending -= 1
+                    if pending == 0 { finish() }
+                }
+            }
+        }
+    }
+
+    /// 标题正文对上的唯一一段终端会话。正文是会话名本身，或 `<会话名> | …`（后面是项目名等）。
+    static func titleMatch(_ body: String, threads: [CodexSessionEvents.Thread]) -> CodexSessionEvents.Thread? {
+        let matches = threads.filter { thread in
+            guard thread.isShownInTerminal, thread.id != nil, let name = thread.name else { return false }
+            return body == name || body.hasPrefix(name + " | ")
+        }
+        guard Set(matches.compactMap(\.id)).count == 1 else { return nil }
+        return matches.first
+    }
+
+    private func show(_ thread: CodexSessionEvents.Thread, in pane: UUID) {
+        guard let id = thread.id, library.registeredPaneIDs.contains(pane),
+              let source = library.source(for: .codex) else { return }
+        let associated = library.paneState(for: pane)?.sessionKey
+        if routes[id]?.pane == pane, associated?.agent == .codex, associated?.nativeID == id { return }
+        let registered = library.registeredPaneIDs
+        let socket = socketPath
+        scanQueue.async { [weak self] in
+            let clients = Self.scanClients(socket: socket, panes: registered)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // 一段会话同一时刻只在一个界面上（续接会先关掉别处的循环）：别的 pane 不再关联它。
+                for other in self.library.panes(forCodexThread: id) where other != pane {
+                    self.library.associate(.none, with: other)
+                }
+                self.record(id, pane: pane, client: clients.first { $0.pane == pane }?.process, reason: .titleMatched)
+                let key = AgentSessionKey(agent: .codex, sourceRoot: source.root.path, nativeID: id)
+                self.library.associate(.attached(PaneSessionAssociation(
+                    key: key, configuration: source.configuration,
+                    workingDirectory: thread.directory ?? NSHomeDirectory())), with: pane)
+            }
         }
     }
 
